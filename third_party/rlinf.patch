@@ -1,0 +1,153 @@
+diff --git a/rlinf/data/embodied_io_struct.py b/rlinf/data/embodied_io_struct.py
+index c4fc6396..0ad4326e 100644
+--- a/rlinf/data/embodied_io_struct.py
++++ b/rlinf/data/embodied_io_struct.py
+@@ -118,13 +118,16 @@ class EnvOutput:
+             else None
+         )
+ 
+-        return {
++        observations = {
+             "main_images": image_tensor,  # [N_ENV, H, W, C]
+             "wrist_images": wrist_image_tensor,  # [N_ENV, H, W, C] or [N_ENV, N_IMG, H, W, C]
+             "extra_view_images": extra_view_image_tensor,  # [N_ENV, N_IMG, H, W, C]
+             "states": states,
+             "task_descriptions": task_descriptions,
+         }
++        if "group_key" in obs:
++            observations["group_key"] = obs["group_key"]  # [N_ENV, 2]
++        return observations
+ 
+     @staticmethod
+     def merge_env_outputs(env_outputs: list[dict]) -> dict[str, Any]:
+diff --git a/rlinf/envs/__init__.py b/rlinf/envs/__init__.py
+index 900af78a..129a4547 100644
+--- a/rlinf/envs/__init__.py
++++ b/rlinf/envs/__init__.py
+@@ -65,6 +65,11 @@ def get_env_cls(env_type: str, env_cfg=None):
+ 
+         return ManiskillRLTEnv
+     elif env_type == SupportedEnvType.LIBERO:
++        if env_cfg is not None and env_cfg.get("env_class", None):
++            from hydra.utils import get_class
++
++            return get_class(env_cfg.env_class)
++
+         from rlinf.envs.libero.libero_env import LiberoEnv
+ 
+         return LiberoEnv
+diff --git a/rlinf/models/embodiment/openpi/__init__.py b/rlinf/models/embodiment/openpi/__init__.py
+index 7b54efc1..e7d7e98e 100644
+--- a/rlinf/models/embodiment/openpi/__init__.py
++++ b/rlinf/models/embodiment/openpi/__init__.py
+@@ -87,7 +87,9 @@ def get_model(cfg: DictConfig, torch_dtype=None):
+             all_state_dict.update(state_dict)
+         model.load_state_dict(all_state_dict, strict=False)
+ 
+-    model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
++    model.paligemma_with_expert.to_bfloat16_for_selected_params(
++        cfg.openpi.get("param_precision", "bfloat16")
++    )
+     # fsdp replace
+     # model.paligemma_with_expert.replace_gemma_decoder_layers()
+     # load data stats
+diff --git a/rlinf/models/embodiment/openpi/openpi_action_model.py b/rlinf/models/embodiment/openpi/openpi_action_model.py
+index 91e30b45..00a13a8e 100644
+--- a/rlinf/models/embodiment/openpi/openpi_action_model.py
++++ b/rlinf/models/embodiment/openpi/openpi_action_model.py
+@@ -365,7 +365,13 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
+         else:
+             raise NotImplementedError
+ 
+-    def sft_forward(self, data, use_action_chunk_loss: bool = False, **kwargs):
++    def sft_forward(
++        self,
++        data,
++        use_action_chunk_loss: bool = False,
++        per_sample: bool = False,
++        **kwargs,
++    ):
+         if hasattr(self, "gradient_checkpointing_disable"):
+             self.gradient_checkpointing_disable()
+ 
+@@ -400,6 +406,8 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
+             loss = super().forward(observation, actions)
+         if use_action_chunk_loss:
+             loss = loss[:, : self.config.action_chunk, : self.config.action_env_dim]
++        if per_sample:
++            return loss.mean(dim=(1, 2))
+         vla_loss = loss.mean()
+         if not self.config.use_rlt:
+             return vla_loss
+@@ -986,7 +994,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
+ 
+         # add value based on the vlm for pi05, expert for pi0
+         if self.use_vlm_value:
+-            values_vlm = self.get_value_from_vlm(prefix_output)
++            values_vlm = self.get_value_from_vlm(prefix_output, prefix_pad_masks)
+         if self.config.joint_logprob:
+             initial_log_prob = self.get_logprob_norm(
+                 x_t, torch.zeros_like(noise), torch.ones_like(noise)
+@@ -1311,7 +1319,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
+             if not self.use_vlm_value:
+                 chains_values.append(value_t)
+         if self.use_vlm_value:
+-            chains_values.append(self.get_value_from_vlm(prefix_output))
++            chains_values.append(self.get_value_from_vlm(prefix_output, prefix_pad_masks))
+         chains_log_probs = torch.stack(chains_log_probs, dim=1)
+         chains_values = torch.stack(chains_values, dim=1)
+ 
+@@ -1322,7 +1330,7 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
+             chains_entropy = torch.zeros_like(chains_log_probs)
+         return chains_log_probs, chains_values, chains_entropy
+ 
+-    def get_value_from_vlm(self, prefix_output):
++    def get_value_from_vlm(self, prefix_output, prefix_pad_masks):
+         # prefix_output:
+         # pi05: [bs, (256 * 3 + 200) = 968, 2048]
+         # pi0: [bs, (256 * 3 + 48) = 816, 1024]
+@@ -1345,7 +1353,10 @@ class OpenPi0ForRLActionPrediction(PI0Pytorch, BasePolicy):
+         elif self.config.value_vlm_mode == "first_token":
+             prefix_mask = [True] * 1 + [False] * (all_token_length - 1)
+         prefix_out_value = prefix_output[:, prefix_mask, :]
+-        prefix_out_value = prefix_out_value.mean(dim=1, keepdim=False)
++        token_weights = prefix_pad_masks[:, prefix_mask].unsqueeze(-1)
++        token_weights = token_weights.to(prefix_out_value.dtype)
++        prefix_out_value = (prefix_out_value * token_weights).sum(dim=1)
++        prefix_out_value = prefix_out_value / token_weights.sum(dim=1).clamp_min(1.0)
+         prefix_out_value = prefix_out_value.to(dtype=torch.float32)
+         values_vlm = self.value_head(prefix_out_value)[:, 0]
+         return values_vlm
+diff --git a/rlinf/workers/actor/fsdp_actor_worker.py b/rlinf/workers/actor/fsdp_actor_worker.py
+index 38c358d2..571edbc7 100644
+--- a/rlinf/workers/actor/fsdp_actor_worker.py
++++ b/rlinf/workers/actor/fsdp_actor_worker.py
+@@ -1344,6 +1344,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
+             )
+         return loss
+ 
++    policy_loss_weight = 1.0
++
++    def accumulate_auxiliary_gradients(self, metrics: dict[str, list[float]]) -> None:
++        """Hook for losses that share the optimizer step of the policy loss."""
++
+     @Worker.timer("run_training")
+     def run_training(self) -> None:
+         """
+@@ -1400,6 +1405,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
+                 )
+ 
+                 self.optimizer.zero_grad()
++                self.accumulate_auxiliary_gradients(metrics)
+                 for idx, batch in enumerate(train_micro_batch):
+                     self.train_micro_batch(
+                         micro_batch=batch,
+@@ -1535,7 +1541,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
+         if self.enable_sft_co_train:
+             loss = self._train_sft_epoch(metrics_data, loss)
+ 
+-        loss /= self.gradient_accumulation
++        loss *= self.policy_loss_weight / self.gradient_accumulation
+         with backward_ctx:
+             self.grad_scaler.scale(loss).backward()
+ 

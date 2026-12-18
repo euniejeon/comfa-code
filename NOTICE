@@ -1,0 +1,8 @@
+ComFa
+Copyright 2026 The ComFa Authors
+
+third_party/rlinf.patch modifies RLinf (https://github.com/RLinf/RLinf),
+Copyright The RLinf Authors, licensed under the Apache License, Version 2.0.
+
+assets/eval_states contains simulator states of the LIBERO-Goal scenes
+(https://github.com/Lifelong-Robot-Learning/LIBERO), licensed under the MIT License.
